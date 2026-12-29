@@ -29,7 +29,7 @@
 #  5. Пять наших правил и граничные значения длины (проверяются только они,
 #     встроенные правила Betterleaks тестируют авторы движка).
 #  6. Сборка конфига: config check, 510 правил (5 наших включены, выключен
-#     только generic-password, generic-credential-uri включён), маркеры stingit
+#     только generic-password, generic-credential-uri включён), minVersion
 #     и права исполняемости.
 #  7. Дополнительная проверка файлов, невидимых в текстовом diff: UTF-16 (с BOM
 #     и без), NUL-байты, архивы и lock-файлы проверяются прямо из индекса Git.
@@ -844,12 +844,13 @@ EOF
   [[ "$output" == *"id = 'generic-credential-uri'"* ]]
 }
 
-@test "Служебные маркеры stingit, minVersion и права +x у хука и конфига на месте" {
+@test "minVersion, файл VERSION и права +x на месте, маркеров версии в файлах нет" {
   [ -x "$HOOK_SOURCE" ]
-  grep -qF '# Managed by stingit' "$HOOK_SOURCE"
-  grep -qF '# Stingit version: @VERSION@' "$HOOK_SOURCE"
-  grep -qF '# Managed by stingit' "$CONFIG_SOURCE"
-  grep -qF '# Stingit version: @VERSION@' "$CONFIG_SOURCE"
+  ! grep -qF '# Managed by stingit' "$HOOK_SOURCE"
+  ! grep -qF '# Stingit version:' "$HOOK_SOURCE"
+  ! grep -qF '# Managed by stingit' "$CONFIG_SOURCE"
+  ! grep -qF '# Stingit version:' "$CONFIG_SOURCE"
+  [ "$(cat "$BATS_TEST_DIRNAME/VERSION")" = "1.0.0" ]
   grep -qF 'minVersion = "2.0.3"' "$CONFIG_SOURCE"
   # В самом конфиге не должно лежать встроенных тестов правил — тесты живут в bats.
   ! grep -qF '[[rules.tests]]' "$CONFIG_SOURCE"
