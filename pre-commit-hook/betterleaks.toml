@@ -7,8 +7,9 @@
 #
 # Что делает конфиг:
 #  1. Берёт все встроенные правила Betterleaks ([extend] useDefault = true).
-#  2. Отключает два шумных правила ("generic-password" и "generic-credential-uri"),
-#     которые давали ложные срабатывания на учебных значениях вроде password/changeme.
+#  2. Отключает только "generic-password": вместо него работает наше правило
+#     custom-password-assignment с фильтрами заглушек, переменных и кода.
+#     Встроенное "generic-credential-uri" (пароль в ссылке) остаётся включённым.
 #  3. Добавляет пять собственных правил ниже с фильтрами безопасных плейсхолдеров.
 # ============================================================
 
@@ -17,50 +18,156 @@ minVersion = "2.0.3"
 
 [extend]
 useDefault = true
-disabledRules = ["generic-password", "generic-credential-uri"]
+disabledRules = ["generic-password"]
 
-# Находит присваивание пароля в свойствах (password=..., password: ..., pwd: ...) в .properties, .yaml, .env и коде.
-# Заменяет шумный generic-password: пропускает ${...}, changeme, admin, testPassword123 и другие заглушки.
+
+# Находит присваивание пароля (password=..., password: ..., pwd: ..., psw=..., db_pw=...,
+# а также формы 'password' => ..., password := ... и значения в `обратных кавычках`) в свойствах и коде.
+# Значение — от 5 символов. Пропускает ${...}, $VAR, changeme, admin, testPassword123 и другие заглушки,
+# переменные и вызовы в исходном коде, а также хеши и зашифрованные пароли.
 [[rules]]
 id = "custom-password-assignment"
 description = "Hardcoded password assignment"
-keywords = ["password", "passwd", "pwd"]
-regex = '''(?i)(?:password|passwd|pwd)\b["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]{7,})"|'([^'\r\n]{7,})'|([^\s"'`#<>;]{7,}))'''
+keywords = ["password", "passwd", "pwd", "psw", "_pw", "-pw", ".pw"]
+valueGroup = 0
+regex = '''(?i)(?:password|passwd|pwd|psw|[_.-]pw)\b["']?[ \t]*(?:=>|:=|=|:)[ \t]*(?:"([^"\r\n]{5,250})"|'([^'\r\n]{5,250})'|`([^`\r\n]{5,250})`|([^\s"'`#<>;,}{]{5,}))(?:[ \t]*(?:[,;)\]}\r\n'"`\\#&|>]|$)|[ \t]+(?:-{1,2}(?:[ \t]|[A-Za-z])|\./|/)|\\[nr])'''
 confidence = "medium"
 filter = '''
-matchesAny(finding.secret, [
-  `(?i)^(\$\{.*\}|\$[A-Z_]+|<.*>|.*placeholder.*|changeme|password123|password|secret|super[-_]?secret([-_]key)?|admin|123456|test[_-]?(password|passwd|secret|key)[0-9]*|your[-_]?.*|.*example.*|.*replace[-_]?me)$`
-])
+let raw = finding["fragment_raw"];
+let beforeLines = split(raw[max(finding["match_start_idx"] - 8192, 0):finding["match_start_idx"]], "\n");
+let linePrefix = beforeLines[len(beforeLines) - 1];
+let isUnquotedAssignment = matchesAny(finding["match"], [
+  `^(?i:password|passwd|pwd|psw|[_.-]pw)\b["']?[ \t]*(?:=>|:=|=|:)[ \t]*[^"'\x60 \t\r\n]`
+]);
+let isCodeFile = matchesAny(attributes["path"], [
+  `(?i)\.(?:c|cc|cpp|cxx|h|hh|hpp|cs|dart|ex|exs|fs|fsx|go|gemspec|groovy|java|js|jsx|mjs|cjs|kt|kts|lua|m|mm|php|pl|pm|py|pyw|r|rake|rb|rs|scala|sql|swift|tf|tfvars|ts|tsx|vb|vue)(?:\.(?:example|sample|template))?$`
+]);
+let isUnquotedCodeValue = isCodeFile && isUnquotedAssignment;
+let isUnquotedExpression = isUnquotedAssignment && matchesAny(finding["secret"], [
+  `^[A-Za-z_][A-Za-z0-9_-]*:\[[^]\r\n]+\]$`,
+  `^[A-Za-z_][A-Za-z0-9_]*[)}\]]+(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*$`
+]);
+let hasNestedUnquotedAssignment = matchesAny(finding["match"], [
+  `^(?i:password|passwd|pwd|psw|[_.-]pw)\b["']?[ \t]*(?:=>|:=|=|:)[ \t]{0,5}[^"'\x60\r\n]*[.,][A-Za-z_][A-Za-z0-9_-]*=`
+]);
+let isOpenCodeCall = matchesAny(finding["secret"], [
+  `^[A-Za-z_$][A-Za-z0-9_.$]*(?:\([^()\r\n]*|\[[^\]\r\n]*)$`,
+  `^\$this->[A-Za-z_][A-Za-z0-9_]*(?:\([^()\r\n]*)?$`,
+  `^\{\{`,
+  `^\$t\(`
+]);
+let isCodeExpression = isUnquotedAssignment && matchesAny(finding["secret"], [
+  `^[A-Za-z_$][A-Za-z0-9_$]*(?:\.|::|->)[A-Za-z_$][A-Za-z0-9_$.:>-]*(?:\([^()\r\n]*\))?$`,
+  `^[A-Za-z_$][A-Za-z0-9_$]*\([^()\r\n]*\)$`
+]);
+let isEnvVarNameValue = matchesAny(finding["secret"], [
+  `^(?:PGPASSWORD|[A-Z][A-Z0-9_]*_(?:PASSWORD|PASSWD|PWD|PSW)(?:_[A-Z0-9]+)*|(?:PASSWORD|PASSWD|PWD|PSW)_[A-Z0-9_]+)$`
+]);
+let isPackageVersion = (matchesAny(linePrefix, [
+  `['"](?:@[a-z0-9~-][a-z0-9._~-]*/(?:[a-z0-9._~-]*-)?|[a-z0-9~][a-z0-9._~-]*-)$`
+]) && matchesAny(finding["secret"], [
+  `^[~^]?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`
+])) || matchesAny(finding["match"], [
+  `(?i)(?:password|passwd|pwd|psw)\b["']?[ \t]*:[ \t]*["'][~^]?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?["']`
+]);
+let isEncryptedAll = matchesAny(finding["secret"], [
+  `(?i)^ENC\[[A-Z0-9][A-Z0-9_.+/-]*(?:,|\]|$)`,
+  `(?i)^ENC\([A-Z0-9+/=_:.,-]{8,}\)$`,
+  `(?i)^\{cipher\}.{4,}$`,
+  `^\$ANSIBLE_VAULT(?:;|$)`,
+  `(?i)^!vault$`,
+  `^age-encryption\.org/v[0-9]+$`,
+  `^-----BEGIN (?:AGE ENCRYPTED FILE|PGP MESSAGE|ENCRYPTED PRIVATE KEY)-----$`,
+  `^U2FsdGVkX1[A-Za-z0-9+/=]{8,}$`,
+  `^vault:v[0-9]+:[A-Za-z0-9+/=_-]{8,}$`,
+  `^gAAAAA[A-Za-z0-9_-]{70,}={0,2}$`,
+  `^\$2[abxy]\$[0-9]{2}\$[./A-Za-z0-9]{7,}$`,
+  `(?i)^\$pbkdf2[-_][^$]+\$.*$`,
+  `(?i)^(?:pbkdf2_(?:sha1|sha256)|bcrypt_sha256|argon2|scrypt|sha1|md5|crypt)\$`,
+  `(?i)^\$(?:1|5|6|7|y|gy|argon2(?:d|i|id)|scrypt|pbkdf2(?:[-_]sha(?:1|224|256|384|512))?|apr1)\$`,
+  `^\$[PH]\$[./A-Za-z0-9]{20,}$`,
+  `(?i)^\{(?:SSHA(?:256|384|512)?|SHA(?:256|384|512)?|MD5|CRYPT|BCRYPT|PBKDF2)}`,
+  `(?i)^SCRAM-SHA-(?:1|256|512)\$`,
+  `(?i)^md5[0-9a-f]{32}$`,
+  `^\*[0-9A-F]{40}$`
+]);
+let isPlaceholder = matchesAny(finding["secret"], [
+  `(?i)^(\$\{.*\}|\$[A-Z_]+|<.*>|.*placeholder.*|changeme|password123|password|secret|super[-_]?secret([-_]key)?|admin|123456|test[_-]?(password|passwd|secret|key)[0-9]*|your[-_]?.*|.*example.*|.*replace[-_]?me)$`,
+  `(?i)^\[?(?:redacted|masked|filtered)\]?$`,
+  `^\*+$`,
+  `^\.+$`,
+  `(?i)^x{4,}$`,
+  `^•+$`,
+  `(?i)^--?passw(?:or)?d$`
+]);
+let isEnvOrVarRef = matchesAny(finding["secret"], [
+  `^\$\{[^}\r\n]+\}$`,
+  `^\$\([^)\r\n]+\)$`,
+  `(?i)^\$env:[A-Za-z_][A-Za-z0-9_]*$`,
+  `^\$[A-Za-z_][A-Za-z0-9_]*$`,
+  `^#[{][^}\r\n]+\}$`,
+  `^\{\{[ \t]*.+[ \t]*\}\}$`,
+  `^%[A-Za-z_][A-Za-z0-9_]*%$`,
+  `^%\{[^}]+\}$`
+]) || (isUnquotedAssignment && matchesAny(finding["match"], [
+  `^(?i:password|passwd|pwd|psw|[_.-]pw)\b["']?[ \t]*(?:=>|:=|=|:)[ \t]*\$[A-Za-z_][A-Za-z0-9_]*(?:->|\[|\()`,
+  `^(?i:password|passwd|pwd|psw|[_.-]pw)\b["']?[ \t]*(?:=>|:=|=|:)[ \t]*(?:[$@][A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*|\[[^]\r\n]+\]|\([^,\r\n)]*\)?)*|:[A-Za-z_][A-Za-z0-9_]*|(?:::)?[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*::[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*|(?i:process\.env|config|settings|credentials?|secrets?|var|local|module|data)(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*|\[[^]\r\n]+\])+|[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*(?:\[[^]\r\n]+\]|\([^,\r\n)]*\)?)(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*|\[[^]\r\n]+\]|\([^,\r\n)]*\)?)*|[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*\.(?i:(?:[a-z0-9]+_)*(?:password|passwd|pwd|psw|token|secret|hex)))[)}\]]*\\?(?:[ \t]*[,;)\]}\r\n]|[ \t]*$|\\[nr])`
+]));
+let isNullOrType = matchesAny(finding["match"], [
+  `^(?i:password|passwd|pwd|psw|[_.-]pw)\b["']?[ \t]*(?:=>|:=|=|:)[ \t]*(?i:nil|null|none|undefined|true|false|string|str|text|integer|int|number|boolean|bool|object)(?:[ \t]*[,;)\]}\r\n]|[ \t]*$|\\[nr])`
+]);
+
+isPlaceholder
+|| isEnvOrVarRef
+|| isNullOrType
+|| isEnvVarNameValue
+|| isPackageVersion
+|| isEncryptedAll
+|| isUnquotedCodeValue
+|| isUnquotedExpression
+|| hasNestedUnquotedAssignment
+|| isOpenCodeCall
+|| isCodeExpression
 '''
 
-# Находит пароль в XML-свойствах Spring: <property name="...password..." value="..."/>, где значение лежит в атрибуте value.
+# Находит пароль в XML-свойствах Spring: <property name="...password..." value="..."/> (порядок атрибутов любой).
 # Обычное правило «ключ = значение» такую запись не ловит, потому что между словом password и паролем стоит атрибут.
+# valueGroup = 0 берёт первую непустую группу, поэтому захват работает и когда value стоит перед name.
 [[rules]]
 id = "custom-xml-property-password"
 description = "Password in XML property value"
 keywords = ["password"]
-regex = '''(?i)<property\s+[^>]*name\s*=\s*["'][^"']*password[^"']*["'][^>]*value\s*=\s*["']([^"']+)["']'''
+valueGroup = 0
+regex = '''(?i)<property(?:[^>]*\sname\s*=\s*["'][^"']*password[^"']*["'][^>]*\svalue\s*=\s*["']([^"']+)["']|[^>]*\svalue\s*=\s*["']([^"']+)["'][^>]*\sname\s*=\s*["'][^"']*password[^"']*["'])'''
 filter = '''matchesAny(finding.secret, [`(?i)^(\$\{.*\}|<.*>|changeme)$`])'''
 confidence = "high"
 
-# Находит токен Telegram-бота по его формату (цифры:A + 34 символа) — в свойствах бота и в ссылках api.telegram.org/bot<токен>/...
-# Дополняет встроенное правило: ловит токен даже там, где рядом нет слова telegram (например, в bot_token=... или в URL).
+
+# Находит токен Telegram-бота по его формату (5–16 цифр, двоеточие, A и ровно 34 символа) —
+# в свойствах бота (bot_token=...), ссылках api.telegram.org/bot<токен>/... и отдельно в строке.
+# Дополняет встроенное правило (оно ищет слово telegram): не цепляет чужие слова вроде clm17791:...
+# и слишком длинные числа. Захват в valueGroup = 1 берёт сам токен без окружающих символов.
 [[rules]]
 id = "custom-telegram-token"
 description = "Telegram bot token"
-keywords = ["bot", "telegram"]
-regex = '''\d{5,16}:A[A-Za-z0-9_-]{34}\b'''
+keywords = ["bot", "telegram", ":a"]
+valueGroup = 1
+regex = '''(?:^|[^A-Za-z0-9_])(?:bot)?([0-9]{5,16}:A[A-Za-z0-9_-]{34})(?:$|[^A-Za-z0-9_-])'''
 confidence = "high"
 
-# Находит пароль прямо в строке подключения: jdbc:postgresql://user:пароль@..., а также mysql, postgres, redis, amqp, mongodb.
-# Заменяет шумный generic-credential-uri: пропускает ${DB_PASSWORD}, слово password, changeme и pass.
+
+# Находит пароль в строках подключения, которые не берёт встроенное generic-credential-uri:
+# jdbc:<диалект>://user:пароль@..., диалекты с драйвером (mysql+pymysql://user:пароль@...) и
+# mssql / sqlserver / oracle / clickhouse. Обычные redis://, mysql://, amqp://, https:// проверяет встроенное правило.
+# Пропускает ${DB_PASSWORD}, слово password, changeme и pass.
 [[rules]]
 id = "custom-url-embedded-password"
 description = "Password embedded in connection URL"
 keywords = ["://"]
-regex = '''(?i)(?:jdbc:[a-z0-9]+|redis|rediss|amqp|amqps|mysql|postgres(?:ql)?|mongodb)://[^\s:/@]+:([^@\s/]+)@'''
+valueGroup = 1
+regex = '''(?i)(?:jdbc:[a-z0-9+.-]+://|[a-z][a-z0-9]*\+[a-z0-9+.-]+://|(?:mssql|sqlserver|oracle|clickhouse)://)[^\s:/@'"`]+:([^@\s/'"`]+)@'''
 confidence = "high"
-filter = '''matchesAny(finding.secret, [`(?i)^(\$\{.*\}|<.*>|password|changeme|pass|user|xxx+)$`])'''
+filter = '''matchesAny(finding["secret"], [`(?i)^(\$\{.*\}|\$[A-Za-z_][A-Za-z0-9_]*|<.*>|\{\{.*\}\}|password|changeme|pass|user|xxx+)$`])'''
 
 # Находит пароль внутри XML-тега <password>значение</password> (настройки серверов, Jenkins/Tomcat, CI-дескрипторы).
 # Пропускает плейсхолдеры ${...} и значения короче 6 символов, чтобы не шуметь на мелочах.

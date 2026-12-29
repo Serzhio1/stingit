@@ -3,20 +3,19 @@ set -uo pipefail
 # ============================================================
 #          Git Pre-Commit Hook — поиск секретов с помощью Betterleaks
 # ------------------------------------------------------------
-# Скрипт проверяет staged-изменения
-# перед созданием коммита с помощью движка Betterleaks.
+# Скрипт проверяет staged-изменения перед созданием коммита с помощью движка Betterleaks.
 # Репозиторий Betterleaks: https://github.com/betterleaks/betterleaks (лицензия MIT)
 #
 # Результат проверки:
 #  - секретов не найдено и сканирование прошло без ошибок -> коммит разрешён
-#  - найден секрет, не найден движок/конфиг или сканер завершился с ошибкой
-#    -> коммит блокируется, в терминал выводится инструкция
+#  - найден секрет, не найден движок/конфиг или сканер завершился с ошибкой -> коммит блокируется, 
+#    в терминал выводится инструкция
 #  - для заведомо ложного срабатывания допускается разовый пропуск:
 #    git commit --no-verify -m "<ваше сообщение к коммиту>"
 #
 # Важно:
 #  - этот скрипт выполняется на этапе до создания коммита
-#  - скрипт должен находиться в активном каталоге хуков Git (обычно ".git/hooks/")
+#  - скрипт должен находиться в каталоге хуков Git (обычно ".git/hooks/")
 #  - скрипт должен называться "pre-commit"
 #  - файл со скриптом должен быть исполняемым (chmod +x)
 #  - коды возврата сканера обрабатываются вручную (поэтому без флага set -e):
@@ -34,7 +33,7 @@ HOOK_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 # ---------- 1. Проверка, что хук запущен внутри git-репозитория ----------
 
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then
   echo "stingit pre-commit: коммит заблокирован — каталог не является git-репозиторием." >&2
   exit 1
 fi
@@ -56,6 +55,10 @@ elif command -v betterleaks >/dev/null 2>&1; then
   BETTERLEAKS_BIN_PATH=$(command -v betterleaks)
 elif [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/betterleaks" ] && [ -x "$HOME/.local/bin/betterleaks" ]; then
   BETTERLEAKS_BIN_PATH="$HOME/.local/bin/betterleaks"
+fi
+
+if [ -n "$BETTERLEAKS_BIN_PATH" ]; then
+  BETTERLEAKS_BIN_PATH="$(cd -- "$(dirname -- "$BETTERLEAKS_BIN_PATH")" && pwd -P)/${BETTERLEAKS_BIN_PATH##*/}"
 fi
 
 if [ -z "$BETTERLEAKS_BIN_PATH" ]; then
@@ -93,6 +96,10 @@ elif [ -f "$HOOK_SCRIPT_DIR/betterleaks.toml" ]; then
   BETTERLEAKS_CONFIG_PATH="$HOOK_SCRIPT_DIR/betterleaks.toml"
 fi
 
+if [ -n "$BETTERLEAKS_CONFIG_PATH" ]; then
+  BETTERLEAKS_CONFIG_PATH="$(cd -- "$(dirname -- "$BETTERLEAKS_CONFIG_PATH")" && pwd -P)/${BETTERLEAKS_CONFIG_PATH##*/}"
+fi
+
 if [ -z "$BETTERLEAKS_CONFIG_PATH" ]; then
   cat >&2 <<'EOF'
 ================================================================
@@ -113,10 +120,177 @@ EOF
   exit 1
 fi
 
+# ---------- Дополнительная проверка файлов, которых нет в текстовом diff ----------
+# Основной проход по "git diff" не видит два типа staged-файлов:
+#  1. Файлы, которые Git считает нетекстовыми (numstat показывает "-" вместо числа строк):
+#     UTF-16 (например .env, перезаписанный PowerShell/CMD), файлы с NUL-байтами, архивы.
+#     Их содержимое берём из индекса Git: UTF-16 перекодируем в UTF-8, NUL-байты удаляем,
+#     архивы отдаём сканеру как есть — он умеет заглядывать внутрь.
+#  2. Lock-файлы зависимостей (package-lock.json, yarn.lock и др.): Betterleaks пропускает
+#     их по имени ещё до применения правил, поэтому токен внутри lock-файла не виден.
+#     Им даём временную копию с суффиксом .stingit-scan — тогда проверяется всё содержимое.
+# Если таких файлов нет, временные папки и дополнительные программы не нужны вовсе.
+STINGIT_TMP_DIR=""
+
+scan_staged_extra_files() {
+  local rec rest added path old_path git_rc=""
+  local files_dir="" blob_file="" dest=""
+  local is_lock_file=0 is_archive=0 scanned_any=0 lock_scanned=0
+  local magic head_hex enc line_bytes b i even_cnt odd_cnt even_nul odd_nul
+  local fs_rc=0
+
+  # git diff отдаёт записи с NUL-разделителем; последняя запись — наш маркер с кодом выхода git,
+  # чтобы ошибка git не превратилась в молчаливый пропуск проверки.
+  while IFS= read -r -d '' rec || [ -n "$rec" ]; do
+    case "$rec" in
+      STINGIT_GIT_RC=*) git_rc=${rec#STINGIT_GIT_RC=}; break ;;
+    esac
+    [ -z "$rec" ] && continue
+    case "$rec" in
+      *$'\t'*) ;;
+      *) continue ;;
+    esac
+    added=${rec%%$'\t'*}
+    rest=${rec#*$'\t'}
+    path=${rest#*$'\t'}
+    if [ -z "$path" ]; then
+      # Переименование/копирование: следующие две записи — старый и новый путь.
+      IFS= read -r -d '' old_path || true
+      IFS= read -r -d '' path || true
+    fi
+    [ -n "$path" ] || continue
+
+    is_lock_file=0
+    case "$path" in
+      package-lock.json|*/package-lock.json|yarn.lock|*/yarn.lock|pnpm-lock.yaml|*/pnpm-lock.yaml|\
+      npm-shrinkwrap.json|*/npm-shrinkwrap.json|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|\
+      deno.lock|*/deno.lock|Pipfile.lock|*/Pipfile.lock|poetry.lock|*/poetry.lock|gradle.lockfile|*/gradle.lockfile)
+        is_lock_file=1 ;;
+    esac
+    if [ "$added" != "-" ] && [ "$is_lock_file" -eq 0 ]; then
+      continue
+    fi
+
+    if [ -z "$STINGIT_TMP_DIR" ]; then
+      STINGIT_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/stingit-precommit.XXXXXX") || {
+        echo "stingit pre-commit: не удалось создать временную папку для дополнительной проверки." >&2
+        return 1
+      }
+      files_dir="$STINGIT_TMP_DIR/files"
+      blob_file="$STINGIT_TMP_DIR/blob"
+    fi
+
+    if [ "$is_lock_file" -eq 1 ] && [ "$added" != "-" ]; then
+      dest="$files_dir/$path.stingit-scan"
+      mkdir -p -- "$(dirname -- "$dest")" || return 1
+      if ! git show ":$path" > "$dest" 2>/dev/null < /dev/null; then
+        rm -f -- "$dest"
+        continue
+      fi
+      scanned_any=1
+      lock_scanned=1
+      continue
+    fi
+
+    mkdir -p -- "$files_dir/$(dirname -- "$path")" || return 1
+    if ! git show ":$path" > "$blob_file" 2>/dev/null < /dev/null; then
+      # Ссылка на подмодуль (gitlink) и т.п. — содержимого файла в этом коммите нет.
+      rm -f -- "$blob_file"
+      continue
+    fi
+    dest="$files_dir/$path"
+    if [ "$is_lock_file" -eq 1 ]; then
+      dest="$dest.stingit-scan"
+      lock_scanned=1
+    fi
+
+    # Архивы узнаём по сигнатуре, чтобы не испортить их удалением NUL-байтов.
+    is_archive=0
+    magic=$(od -An -v -tx1 -N8 "$blob_file" 2>/dev/null < /dev/null | tr -d ' \n')
+    case "$magic" in
+      504b*|377a*|5261*|1f8b*|fd377a*|28b52ffd*|425a*|4c5a4950*|04224d18*) is_archive=1 ;;
+    esac
+    if [ "$is_archive" -eq 0 ]; then
+      case "$path" in
+        *.tar|*.tar.*) is_archive=1 ;;
+      esac
+    fi
+    if [ "$is_archive" -eq 0 ]; then
+      head_hex=$(od -An -v -tx1 -j257 -N5 "$blob_file" 2>/dev/null < /dev/null | tr -d ' \n')
+      [ "$head_hex" = "7573746172" ] && is_archive=1
+    fi
+    if [ "$is_archive" -eq 1 ]; then
+      mv -f -- "$blob_file" "$dest" || return 1
+      scanned_any=1
+      continue
+    fi
+
+    enc=""
+    case "$magic" in
+      fffe*|feff*) enc="UTF-16" ;;
+    esac
+    if [ -z "$enc" ]; then
+      # UTF-16 без метки в начале (BOM): в начале файла нулевой байт идёт через один.
+      line_bytes=$(od -An -v -tx1 -N256 "$blob_file" 2>/dev/null < /dev/null | tr -s '[:space:]' ' ')
+      i=0; even_cnt=0; odd_cnt=0; even_nul=0; odd_nul=0
+      for b in $line_bytes; do
+        if [ $((i % 2)) -eq 0 ]; then
+          even_cnt=$((even_cnt + 1))
+          [ "$b" = "00" ] && even_nul=$((even_nul + 1))
+        else
+          odd_cnt=$((odd_cnt + 1))
+          [ "$b" = "00" ] && odd_nul=$((odd_nul + 1))
+        fi
+        i=$((i + 1))
+      done
+      if [ "$odd_cnt" -gt 0 ] && [ $((odd_nul * 100)) -ge $((odd_cnt * 30)) ] && [ $((even_nul * 100)) -le $((even_cnt * 10)) ]; then
+        enc="UTF-16LE"
+      elif [ "$even_cnt" -gt 0 ] && [ $((even_nul * 100)) -ge $((even_cnt * 30)) ] && [ $((odd_nul * 100)) -le $((odd_cnt * 10)) ]; then
+        enc="UTF-16BE"
+      fi
+    fi
+
+    if [ -n "$enc" ]; then
+      if ! iconv -f "$enc" -t UTF-8 "$blob_file" > "$dest" 2>/dev/null; then
+        echo "stingit pre-commit: не удалось прочитать кодировку файла «$path»." >&2
+        rm -f -- "$blob_file"
+        return 1
+      fi
+      rm -f -- "$blob_file"
+    else
+      if ! tr -d '\000' < "$blob_file" > "$dest"; then
+        rm -f -- "$blob_file"
+        return 1
+      fi
+      rm -f -- "$blob_file"
+    fi
+    scanned_any=1
+  done < <( git diff --cached --numstat -z --diff-filter=d --no-ext-diff; printf '\0STINGIT_GIT_RC=%s\0' "$?" )
+
+  if [ "$git_rc" != "0" ]; then
+    echo "stingit pre-commit: не удалось получить список staged-файлов для дополнительной проверки." >&2
+    return 1
+  fi
+  [ "$scanned_any" -eq 1 ] || return 0
+
+  ( cd "$STINGIT_TMP_DIR/files" && "$BETTERLEAKS_BIN_PATH" filesystem . \
+      --redact --no-color --no-banner --log-level error \
+      --exit-code "$SECRETS_FOUND_EXIT_CODE" \
+      --max-archive-depth=8 --max-decode-depth=5 \
+      --config "$BETTERLEAKS_CONFIG_PATH" < /dev/null >&2 ) || fs_rc=$?
+
+  if [ "$fs_rc" -eq "$SECRETS_FOUND_EXIT_CODE" ] && [ "$lock_scanned" -eq 1 ]; then
+    echo "stingit pre-commit: lock-файлы проверяются содержимым; в отчёте к их имени добавлен суффикс .stingit-scan" >&2
+  fi
+  return "$fs_rc"
+}
+
 # ---------- 4. Сканирование staged-изменений и разбор результата ----------
 # --no-ext-diff: не вызывать внешние diff-программы из настроек пользователя.
 # --redact: не печатать сами значения секретов. --log-level error: без лишних логов.
 # Весь вывод направляем в stderr в порядке следования, чтобы карточки и памятка не перемешивались.
+
+trap 'if [ -n "$STINGIT_TMP_DIR" ] && [ -d "$STINGIT_TMP_DIR" ]; then rm -rf -- "$STINGIT_TMP_DIR"; fi' EXIT
 
 SCAN_EXIT_CODE=0
 git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
@@ -125,7 +299,14 @@ git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
       --config "$BETTERLEAKS_CONFIG_PATH" >&2 || SCAN_EXIT_CODE=$?
 
 if [ "$SCAN_EXIT_CODE" -eq 0 ]; then
-  exit 0
+  scan_staged_extra_files || SCAN_EXIT_CODE=$?
+  if [ -n "$STINGIT_TMP_DIR" ] && [ -d "$STINGIT_TMP_DIR" ]; then
+    rm -rf -- "$STINGIT_TMP_DIR"
+    STINGIT_TMP_DIR=""
+  fi
+  if [ "$SCAN_EXIT_CODE" -eq 0 ]; then
+    exit 0
+  fi
 fi
 
 if [ "$SCAN_EXIT_CODE" -eq "$SECRETS_FOUND_EXIT_CODE" ]; then
