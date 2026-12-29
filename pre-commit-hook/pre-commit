@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -uo pipefail
+# ============================================================
+#          Git Pre-Commit Hook — поиск секретов (Betterleaks)
+# ------------------------------------------------------------
+# Скрипт проверяет staged-изменения
+# перед созданием коммита с помощью движка Betterleaks.
+#
+# Результат проверки:
+#  - секретов не найдено и сканирование прошло без ошибок -> коммит разрешён
+#  - найден секрет, не найден движок/конфиг или сканер завершился с ошибкой
+#    -> коммит блокируется, в терминал выводится инструкция
+#  - для заведомо ложного срабатывания допускается разовый пропуск:
+#    git commit --no-verify -m "<ваше сообщение к коммиту>"
+#
+# Важно:
+#  - этот скрипт выполняется на этапе до создания коммита
+#  - скрипт должен находиться в активном каталоге хуков Git (обычно ".git/hooks/")
+#  - скрипт должен называться "pre-commit"
+#  - файл со скриптом должен быть исполняемым (chmod +x)
+#  - коды возврата сканера обрабатываются вручную (поэтому без флага set -e):
+#    для найденных секретов задан отдельный код 10 (--exit-code 10), остальные ошибки дают код 1
+#
+# Managed by stingit
+# Stingit version: @VERSION@
+# ============================================================
+
+# Код возврата Betterleaks при найденных секретах (задаётся через --exit-code),
+# чтобы отличать находки от внутренних ошибок сканера или конфига (обычно код 1).
+readonly LEAK_SECRETS_EXIT_CODE=10
+
+HOOK_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+# ---------- 1. Проверка, что хук запущен внутри git-репозитория ----------
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "stingit pre-commit: коммит заблокирован — каталог не является git-репозиторием." >&2
+  exit 1
+fi
+
+GIT_REPO_ROOT_DIR=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "stingit pre-commit: коммит заблокирован — не удалось определить корень git-репозитория." >&2
+  exit 1
+}
+cd "$GIT_REPO_ROOT_DIR" || exit 1
+
+# ---------- 2. Поиск программы Betterleaks ----------
+
+BETTERLEAKS_BIN_PATH=""
+if [ -n "${BETTERLEAKS_BIN:-}" ]; then
+  if [ -f "$BETTERLEAKS_BIN" ] && [ -x "$BETTERLEAKS_BIN" ]; then
+    BETTERLEAKS_BIN_PATH="$BETTERLEAKS_BIN"
+  fi
+elif command -v betterleaks >/dev/null 2>&1; then
+  BETTERLEAKS_BIN_PATH=$(command -v betterleaks)
+elif [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/betterleaks" ] && [ -x "$HOME/.local/bin/betterleaks" ]; then
+  BETTERLEAKS_BIN_PATH="$HOME/.local/bin/betterleaks"
+fi
+
+if [ -z "$BETTERLEAKS_BIN_PATH" ]; then
+  cat >&2 <<'EOF'
+================================================================
+  КОММИТ ЗАБЛОКИРОВАН: не найден движок сканирования секретов Betterleaks.
+================================================================
+  Искали в:
+    1. $BETTERLEAKS_BIN
+    2. PATH
+    3. ~/.local/bin/betterleaks
+
+  Чтобы установить движок поиска секретов от "Betterleaks" и хуки от "Stingit",
+  скопируйте команду ниже и выполните её в терминале:
+
+    ~/.local/share/stingit/install.sh --target "$(git rev-parse --show-toplevel)"
+
+  Либо укажите путь к уже установленной программе Betterleaks в переменной
+  BETTERLEAKS_BIN и повторите коммит.
+================================================================
+EOF
+  exit 1
+fi
+
+# ---------- 3. Поиск конфига правил Betterleaks ----------
+
+BETTERLEAKS_CONFIG_PATH=""
+if [ -n "${BETTERLEAKS_CONFIG:-}" ]; then
+  if [ -f "$BETTERLEAKS_CONFIG" ] && [ -r "$BETTERLEAKS_CONFIG" ]; then
+    BETTERLEAKS_CONFIG_PATH="$BETTERLEAKS_CONFIG"
+  fi
+elif [ -f "$GIT_REPO_ROOT_DIR/.betterleaks.toml" ]; then
+  BETTERLEAKS_CONFIG_PATH="$GIT_REPO_ROOT_DIR/.betterleaks.toml"
+elif [ -f "$HOOK_SCRIPT_DIR/betterleaks.toml" ]; then
+  BETTERLEAKS_CONFIG_PATH="$HOOK_SCRIPT_DIR/betterleaks.toml"
+fi
+
+if [ -z "$BETTERLEAKS_CONFIG_PATH" ]; then
+  cat >&2 <<'EOF'
+================================================================
+  КОММИТ ЗАБЛОКИРОВАН: не найден конфиг правил поиска секретов для Betterleaks.
+================================================================
+  ГДЕ ИСКАЛИ:
+    • в $BETTERLEAKS_CONFIG
+    • в <корень проекта>/.betterleaks.toml
+    • рядом с хуком: <каталог хуков>/betterleaks.toml
+
+  КАК ИСПРАВИТЬ:
+    Переустановите хуки, движок поиска секретов и конфиг правил одной командой.
+    Скопируйте её ниже и выполните в терминале:
+
+    ~/.local/share/stingit/install.sh --target "$(git rev-parse --show-toplevel)"
+================================================================
+EOF
+  exit 1
+fi
+
+# ---------- 4. Сканирование staged-изменений и разбор результата ----------
+# --no-ext-diff: не вызывать внешние diff-программы из настроек пользователя.
+# --redact: не печатать сами значения секретов. --log-level error: без лишних логов.
+# Весь вывод направляем в stderr в порядке следования, чтобы карточки и памятка не перемешивались.
+
+SCAN_EXIT_CODE=0
+git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
+  | "$BETTERLEAKS_BIN_PATH" stdin --git-diff --redact --no-color --no-banner \
+      --log-level error --exit-code "$LEAK_SECRETS_EXIT_CODE" \
+      --config "$BETTERLEAKS_CONFIG_PATH" >&2 || SCAN_EXIT_CODE=$?
+
+if [ "$SCAN_EXIT_CODE" -eq 0 ]; then
+  exit 0
+fi
+
+if [ "$SCAN_EXIT_CODE" -eq "$LEAK_SECRETS_EXIT_CODE" ]; then
+  cat >&2 <<'EOF'
+================================================================
+  КОММИТ ЗАБЛОКИРОВАН: в staged-изменениях найден секрет!
+================================================================
+  КАК ИСПРАВИТЬ:
+    1. Откройте указанный выше файл и уберите секрет из кода.
+       Вынесите его в переменную окружения или в локальный файл, не попадающий в Git.
+       Если ключ настоящий и уже где-то публиковался — отзовите и перевыпустите его.
+    2. Добавьте исправленный файл в индекс заново:
+         git add <путь-к-файлу>
+    3. Повторите git commit.
+
+  ЕСЛИ ВЫ УВЕРЕНЫ, ЧТО ЭТО ЛОЖНОЕ СРАБАТЫВАНИЕ:
+    Повторите коммит с флагом --no-verify вот так: git commit --no-verify -m "<ваше сообщение к коммиту>"
+
+  НИКОГДА не используйте флаг --no-verify для настоящих секретов:
+    Они навсегда останутся в локальной истории Git и уйдут на удаленный репозиторий при push!
+================================================================
+EOF
+  exit 1
+fi
+
+# Любой другой код: ошибка сканера, битый конфиг, слишком старая версия движка и т.д.
+{
+  cat <<EOF
+================================================================
+  КОММИТ ЗАБЛОКИРОВАН: ошибка работы сканера Betterleaks (код $SCAN_EXIT_CODE).
+================================================================
+  Проверка поиска секретов в staged-изменениях не смогла выполниться.
+
+  КАК ИСПРАВИТЬ:
+    Проверьте конфиг правил этой командой (скопируйте и выполните в терминале):
+
+    betterleaks config check -c "$BETTERLEAKS_CONFIG_PATH"
+
+    Если причина в старой версии — обновите движок поиска секретов от "Betterleaks" и хуки от "Stingit":
+
+    ~/.local/share/stingit/install.sh --target "\$(git rev-parse --show-toplevel)" --upgrade-engine
+================================================================
+EOF
+} >&2
+exit 1
