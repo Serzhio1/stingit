@@ -1,0 +1,73 @@
+# Managed by stingit
+# Stingit version: @VERSION@
+# ============================================================
+# Конфиг правил Betterleaks для хука pre-commit
+#
+# Ссылка на движок Betterleaks: https://github.com/betterleaks/betterleaks (лицензия MIT)
+#
+# Что делает конфиг:
+#  1. Берёт все встроенные правила Betterleaks ([extend] useDefault = true).
+#  2. Отключает два шумных правила ("generic-password" и "generic-credential-uri"),
+#     которые давали ложные срабатывания на учебных значениях вроде password/changeme.
+#  3. Добавляет пять собственных правил ниже с фильтрами безопасных плейсхолдеров.
+# ============================================================
+
+# Минимально допустимая версия движка Betterleaks.
+minVersion = "2.0.3"
+
+[extend]
+useDefault = true
+disabledRules = ["generic-password", "generic-credential-uri"]
+
+# Находит присваивание пароля в свойствах (password=..., password: ..., pwd: ...) в .properties, .yaml, .env и коде.
+# Заменяет шумный generic-password: пропускает ${...}, changeme, admin, testPassword123 и другие заглушки.
+[[rules]]
+id = "custom-password-assignment"
+description = "Hardcoded password assignment"
+keywords = ["password", "passwd", "pwd"]
+regex = '''(?i)(?:password|passwd|pwd)\b["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]{7,})"|'([^'\r\n]{7,})'|([^\s"'`#<>;]{7,}))'''
+confidence = "medium"
+filter = '''
+matchesAny(finding.secret, [
+  `(?i)^(\$\{.*\}|\$[A-Z_]+|<.*>|.*placeholder.*|changeme|password123|password|secret|super[-_]?secret([-_]key)?|admin|123456|test[_-]?(password|passwd|secret|key)[0-9]*|your[-_]?.*|.*example.*|.*replace[-_]?me)$`
+])
+'''
+
+# Находит пароль в XML-свойствах Spring: <property name="...password..." value="..."/>, где значение лежит в атрибуте value.
+# Обычное правило «ключ = значение» такую запись не ловит, потому что между словом password и паролем стоит атрибут.
+[[rules]]
+id = "custom-xml-property-password"
+description = "Password in XML property value"
+keywords = ["password"]
+regex = '''(?i)<property\s+[^>]*name\s*=\s*["'][^"']*password[^"']*["'][^>]*value\s*=\s*["']([^"']+)["']'''
+filter = '''matchesAny(finding.secret, [`(?i)^(\$\{.*\}|<.*>|changeme)$`])'''
+confidence = "high"
+
+# Находит токен Telegram-бота по его формату (цифры:A + 34 символа) — в свойствах бота и в ссылках api.telegram.org/bot<токен>/...
+# Дополняет встроенное правило: ловит токен даже там, где рядом нет слова telegram (например, в bot_token=... или в URL).
+[[rules]]
+id = "custom-telegram-token"
+description = "Telegram bot token"
+keywords = ["bot", "telegram"]
+regex = '''\d{5,16}:A[A-Za-z0-9_-]{34}\b'''
+confidence = "high"
+
+# Находит пароль прямо в строке подключения: jdbc:postgresql://user:пароль@..., а также mysql, postgres, redis, amqp, mongodb.
+# Заменяет шумный generic-credential-uri: пропускает ${DB_PASSWORD}, слово password, changeme и pass.
+[[rules]]
+id = "custom-url-embedded-password"
+description = "Password embedded in connection URL"
+keywords = ["://"]
+regex = '''(?i)(?:jdbc:[a-z0-9]+|redis|rediss|amqp|amqps|mysql|postgres(?:ql)?|mongodb)://[^\s:/@]+:([^@\s/]+)@'''
+confidence = "high"
+filter = '''matchesAny(finding.secret, [`(?i)^(\$\{.*\}|<.*>|password|changeme|pass|user|xxx+)$`])'''
+
+# Находит пароль внутри XML-тега <password>значение</password> (настройки серверов, Jenkins/Tomcat, CI-дескрипторы).
+# Пропускает плейсхолдеры ${...} и значения короче 6 символов, чтобы не шуметь на мелочах.
+[[rules]]
+id = "custom-xml-password-tag"
+description = "Password inside XML password tag"
+keywords = ["<password>"]
+regex = '''(?i)<password>\s*([^<\s][^<]{5,})\s*</password>'''
+confidence = "high"
+filter = '''matchesAny(finding.secret, [`(?i)^(\$\{.*\}|<.*>)$`])'''

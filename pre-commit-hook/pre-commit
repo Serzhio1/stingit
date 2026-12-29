@@ -28,7 +28,7 @@ set -uo pipefail
 
 # Код возврата Betterleaks при найденных секретах (задаётся через --exit-code),
 # чтобы отличать находки от внутренних ошибок сканера или конфига (обычно код 1).
-readonly LEAK_SECRETS_EXIT_CODE=10
+readonly SECRETS_FOUND_EXIT_CODE=10
 
 HOOK_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
@@ -121,14 +121,14 @@ fi
 SCAN_EXIT_CODE=0
 git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
   | "$BETTERLEAKS_BIN_PATH" stdin --git-diff --redact --no-color --no-banner \
-      --log-level error --exit-code "$LEAK_SECRETS_EXIT_CODE" \
+      --log-level error --exit-code "$SECRETS_FOUND_EXIT_CODE" \
       --config "$BETTERLEAKS_CONFIG_PATH" >&2 || SCAN_EXIT_CODE=$?
 
 if [ "$SCAN_EXIT_CODE" -eq 0 ]; then
   exit 0
 fi
 
-if [ "$SCAN_EXIT_CODE" -eq "$LEAK_SECRETS_EXIT_CODE" ]; then
+if [ "$SCAN_EXIT_CODE" -eq "$SECRETS_FOUND_EXIT_CODE" ]; then
   cat >&2 <<'EOF'
 ================================================================
   КОММИТ ЗАБЛОКИРОВАН: в staged-изменениях найден секрет!
