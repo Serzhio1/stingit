@@ -9,8 +9,8 @@ set -euo pipefail
 #  1. В начале обязательно один из разрешенных типов:
 #       fix:, refactor:, test:, feat:, docs:, chore:, build:, ci:, style:, perf:, revert:
 #  2. Проверка задачи зависит от режима TASK_CHECK_MODE:
-#       disabled (по умолчанию) — задача не проверяется, сразу после типа идет описание;
-#       optional — задача по желанию, но если сразу после типа указаны скобки [...], формат задачи и префикс проверяются;
+#       disabled — задача не проверяется, сразу после типа идет описание;
+#       optional (по умолчанию) — задача по желанию, но если сразу после типа указаны скобки [...], формат задачи и префикс проверяются;
 #       required — задача обязательна: после типа через один пробел идет [PREFIX-N].
 #  3. После типа (и задачи, если она есть) через один пробел должно идти содержательное
 #     описание изменений. Для этого пункта проводится проверка на:
@@ -18,7 +18,7 @@ set -euo pipefail
 #      - минимальное количество символов в описании изменений
 #      - максимальную длину всего сообщения коммита
 #
-# Строки, начинающиеся с "#" (служебные комментарии Git в окне редактора), перед проверкой удаляются.
+# Строки, начинающиеся с символа "#", перед проверкой удаляются — это служебные комментарии Git в окне редактора.
 # Все настройки хранятся только в файле commit-msg.conf рядом с файлом хука.
 #
 # Примеры валидных сообщений:
@@ -44,11 +44,29 @@ set -euo pipefail
 # ============================================================
 
 
-# ---------- Чтение настроек из файла commit-msg.conf ----------
+# ---------- Объявление всех переменных хука в одном месте ----------
+# Допустимые значения режима проверки задачи TASK_CHECK_MODE
+readonly MODE_REQUIRED="required"
+readonly MODE_OPTIONAL="optional"
+readonly MODE_DISABLED="disabled"
+
+# Настройки из commit-msg.conf объявляются без значений — их заполнит только чтение файла ниже
+declare ALLOWED_COMMIT_TYPES TASK_CHECK_MODE PREFIX_TASK_NAME
+declare MAX_LEN_COMMIT_MESSAGE MIN_COUNT_WORDS_IN_DESCRIPTION_CHANGES MIN_COUNT_CHARS_IN_DESCRIPTION_CHANGES
+
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK_NAME="${BASH_SOURCE[0]##*/}"
 CONF_FILE="${HOOK_DIR}/${HOOK_NAME}.conf"
+COMMIT_MESSAGE_FILE="${1:-}"
 
+# Вспомогательные переменные для чтения и проверки настроек
+declare HOOKS_PARENT PROJECT_DIR line key value first_char last_char param_name num_param
+
+# Переменные сообщения и подсказки, заполняются ниже один раз до начала проверок
+declare EXAMPLE_GOOD_COMMIT_MESSAGE ROW_COMMIT_MESSAGE COMMIT_MESSAGE LEN_COMMIT_MESSAGE
+declare AFTER_TYPE DESCRIPTION_CHANGES COUNT_WORDS_IN_DESCRIPTION_CHANGES COUNT_CHARS_IN_DESCRIPTION_CHANGES
+
+# ---------- Чтение настроек из файла commit-msg.conf ----------
 if [[ ! -f "${CONF_FILE}" || ! -r "${CONF_FILE}" ]]; then
     HOOKS_PARENT="$(cd "${HOOK_DIR}/.." 2>/dev/null && pwd || true)"
     if [[ -n "${HOOKS_PARENT}" && "${HOOKS_PARENT##*/}" == ".git" ]]; then
@@ -58,8 +76,8 @@ if [[ ! -f "${CONF_FILE}" || ! -r "${CONF_FILE}" ]]; then
     fi
     echo "Ошибка: не найден файл настроек хука: ${CONF_FILE}"
     echo "Хук commit-msg берёт все настройки только из файла commit-msg.conf, который лежит рядом с ним."
-    echo "Как восстановить файл настроек (выберите один вариант и выполните в терминале):"
-    echo "  Вариант 1. Репозиторий stingit уже скачан на компьютер (например, в ~/stingit):"
+    echo "Как восстановить файл настроек — выберите один из двух вариантов и выполните команды в терминале:"
+    echo "  Вариант 1. Репозиторий stingit уже скачан на компьютер, например в папку ~/stingit:"
     echo "     cp ~/stingit/commit-msg-hook/commit-msg.conf \"${CONF_FILE}\""
     echo "  Вариант 2. Репозиторий stingit ещё не скачан — скачать его и установить хуки заново:"
     echo "     git clone https://github.com/Serzhio1/stingit.git ~/stingit"
@@ -80,7 +98,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         # Убираем пробелы и табуляцию по краям значения
         value="${value#"${value%%[![:space:]]*}"}"
         value="${value%"${value##*[![:space:]]}"}"
-        # Снимаем парные внешние кавычки (одинарные или двойные), если они есть
+        # Снимаем парные внешние одинарные или двойные кавычки, если они есть
         if (( ${#value} >= 2 )); then
             first_char="${value:0:1}"
             last_char="${value: -1}"
@@ -105,45 +123,55 @@ for param_name in ALLOWED_COMMIT_TYPES TASK_CHECK_MODE PREFIX_TASK_NAME MAX_LEN_
 done
 
 if [[ ! "${ALLOWED_COMMIT_TYPES}" =~ ^[a-z0-9]+:(\|[a-z0-9]+:)*$ ]]; then
-    echo "Ошибка: параметр ALLOWED_COMMIT_TYPES в ${CONF_FILE} должен быть списком типов с двоеточием через | (например: fix:|refactor:|test:)"
+    echo "Ошибка: параметр ALLOWED_COMMIT_TYPES в ${CONF_FILE} должен быть списком типов с двоеточием через |. Пример списка: fix:|refactor:|test:"
     exit 1
 fi
 
-if [[ "${TASK_CHECK_MODE}" != "required" && "${TASK_CHECK_MODE}" != "optional" && "${TASK_CHECK_MODE}" != "disabled" ]]; then
-    echo "Ошибка: параметр TASK_CHECK_MODE в ${CONF_FILE} должен быть одним из значений: required, optional, disabled (сейчас: ${TASK_CHECK_MODE})"
+if [[ "${TASK_CHECK_MODE}" != "${MODE_REQUIRED}" && "${TASK_CHECK_MODE}" != "${MODE_OPTIONAL}" && "${TASK_CHECK_MODE}" != "${MODE_DISABLED}" ]]; then
+    echo "Ошибка: параметр TASK_CHECK_MODE в ${CONF_FILE} должен быть одним из значений: required, optional, disabled. Сейчас указано значение: ${TASK_CHECK_MODE}"
     exit 1
 fi
 
 if [[ ! "${PREFIX_TASK_NAME}" =~ ^[A-Za-z0-9]+$ ]]; then
-    echo "Ошибка: параметр PREFIX_TASK_NAME в ${CONF_FILE} должен состоять только из латинских букв и цифр (сейчас: ${PREFIX_TASK_NAME})"
+    echo "Ошибка: параметр PREFIX_TASK_NAME в ${CONF_FILE} должен состоять только из латинских букв и цифр. Сейчас указано значение: ${PREFIX_TASK_NAME}"
     exit 1
 fi
 
 for num_param in MAX_LEN_COMMIT_MESSAGE MIN_COUNT_WORDS_IN_DESCRIPTION_CHANGES MIN_COUNT_CHARS_IN_DESCRIPTION_CHANGES; do
     if [[ ! "${!num_param}" =~ ^[1-9][0-9]*$ ]]; then
-        echo "Ошибка: параметр ${num_param} в ${CONF_FILE} должен быть целым положительным числом (сейчас: ${!num_param})"
+        echo "Ошибка: параметр ${num_param} в ${CONF_FILE} должен быть целым положительным числом. Сейчас указано значение: ${!num_param}"
         exit 1
     fi
 done
 
+# Пример для текстов ошибок — зависит от префикса задачи из настроек, поэтому собирается после проверки .conf
+EXAMPLE_GOOD_COMMIT_MESSAGE="Пример хорошего коммита «fix: [${PREFIX_TASK_NAME}-1194] написал метод 'calcDevSalary()', который увеличивает зарплату программистам вдвое»"
+
 # ---------- Проверка аргумента с путем к файлу сообщения ----------
-if (( $# < 1 )) || [[ -z "${1:-}" ]]; then
+if [[ -z "${COMMIT_MESSAGE_FILE}" ]]; then
     echo "Ошибка: не передан путь к файлу с сообщением коммита"
     exit 1
 fi
-COMMIT_MESSAGE_FILE="$1"
 if [[ ! -f "${COMMIT_MESSAGE_FILE}" || ! -r "${COMMIT_MESSAGE_FILE}" ]]; then
     echo "Ошибка: файл с сообщением коммита не существует или недоступен для чтения: ${COMMIT_MESSAGE_FILE}"
     exit 1
 fi
 
-# Переменные, в которых не стоит менять значения
+# ---------- Заполнение всех переменных сообщения один раз до проверок ----------
 ROW_COMMIT_MESSAGE=$(<"${COMMIT_MESSAGE_FILE}")
-# CRLF -> LF, удаление служебных строк Git, начинающихся с '#'
-# (командная подстановка $(...) также убирает переносы строк в самом конце, как это делает Git)
+# CRLF -> LF и удаление строк, начинающихся с '#'. Командная подстановка убирает переносы строк в конце, как Git
 COMMIT_MESSAGE=$(printf '%s\n' "${ROW_COMMIT_MESSAGE}" | tr -d '\r' | sed '/^#/d')
+LEN_COMMIT_MESSAGE=${#COMMIT_MESSAGE}
 
-EXAMPLE_GOOD_COMMIT_MESSAGE="Пример хорошего коммита «fix: [${PREFIX_TASK_NAME}-1194] написал метод 'calcDevSalary()', который увеличивает зарплату программистам вдвое»"
+AFTER_TYPE=$(printf '%s\n' "${COMMIT_MESSAGE}" | sed -E "s/^(${ALLOWED_COMMIT_TYPES})[[:space:]]//")
+if [[ "${TASK_CHECK_MODE}" == "${MODE_DISABLED}" ]]; then
+    DESCRIPTION_CHANGES="${AFTER_TYPE}"
+else
+    DESCRIPTION_CHANGES=$(printf '%s\n' "${AFTER_TYPE}" | sed -E "s/^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]//")
+fi
+
+COUNT_WORDS_IN_DESCRIPTION_CHANGES=$(printf '%s\n' "${DESCRIPTION_CHANGES}" | wc -w)
+COUNT_CHARS_IN_DESCRIPTION_CHANGES=$(printf '%s' "${DESCRIPTION_CHANGES}" | wc -m)
 
 # Сообщения слияния веток и стандартного отката коммита пропускаем сразу
 if [[ "${COMMIT_MESSAGE}" == Merge\ * || "${COMMIT_MESSAGE}" == Revert\ \"* ]]; then
@@ -157,138 +185,91 @@ if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES}) ]]; then
     exit 1
 fi
 
-if [[ "${TASK_CHECK_MODE}" == "required" ]]; then
-    # ---------- Режим required: задача обязательна ----------
-    # ---------- 2. Проверка на наличие задачи и описания изменений ----------
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]*$ ]]; then
+# ---------- 2–3. Проверка наличия текста после типа и ровно одного пробела после двоеточия ----------
+if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]*$ ]]; then
+    if [[ "${TASK_CHECK_MODE}" == "${MODE_REQUIRED}" ]]; then
         echo "Ошибка: помимо типа коммита, в сообщении обязательно должны присутствовать задача и описание изменений"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
+    else
+        echo "Ошибка: помимо типа коммита, в сообщении обязательно должно присутствовать описание изменений"
     fi
+    echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
+    exit 1
+fi
 
-    # ---------- 3. Проверка на наличие пробела и отсутствие лишних символов перед задачей ----------
-    if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]] ]]; then
+if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]] ]]; then
+    if [[ "${TASK_CHECK_MODE}" == "${MODE_REQUIRED}" ]]; then
         echo "Ошибка: перед задачей должен находиться один пробел и никаких лишних символов"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
+    else
+        echo "Ошибка: после типа коммита должен находиться один пробел и никаких лишних символов"
     fi
+    echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
+    exit 1
+fi
 
-    # ---------- 3.1. Проверка на наличие единственного пробела перед задачей ----------
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]{2,} ]]; then
+if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]{2,} ]]; then
+    if [[ "${TASK_CHECK_MODE}" == "${MODE_REQUIRED}" ]]; then
         echo "Ошибка: перед задачей должен находиться только один пробел"
+    else
+        echo "Ошибка: после типа коммита должен находиться только один пробел"
+    fi
+    echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
+    exit 1
+fi
+
+# ---------- 4–6. Проверка задачи и пробела после неё: единый код для режимов required и optional ----------
+if [[ "${AFTER_TYPE}" == \[* && "${TASK_CHECK_MODE}" != "${MODE_DISABLED}" ]]; then
+    # Чужой префикс до дефиса — отдельная ошибка с указанием найденного префикса
+    if [[ "${AFTER_TYPE}" =~ ^\[([[:alnum:]]+)- ]]; then
+        if [[ "${BASH_REMATCH[1]}" != "${PREFIX_TASK_NAME}" ]]; then
+            echo "Ошибка: указан чужой префикс задачи «${BASH_REMATCH[1]}» вместо «${PREFIX_TASK_NAME}», который указан в файле 'commit-msg.conf'"
+            echo "Ожидается задача в формате [${PREFIX_TASK_NAME}-123]"
+            echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
+            exit 1
+        fi
+    fi
+
+    # Свой префикс указан, но после дефиса нет номера из цифр или закрывающей скобки сразу после номера
+    if [[ "${AFTER_TYPE}" == \[${PREFIX_TASK_NAME}-* ]]; then
+        if [[ ! "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\] ]]; then
+            echo "Ошибка: после префикса задачи ${PREFIX_TASK_NAME}- должен идти номер задачи из цифр"
+            echo "Ожидается задача в формате [${PREFIX_TASK_NAME}-123]"
+            echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
+            exit 1
+        fi
+    fi
+
+    if [[ ! "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\] ]]; then
+        echo "Ошибка: задача в скобках после типа коммита должна быть в формате [${PREFIX_TASK_NAME}-123]"
         echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
         exit 1
     fi
 
-    # ---------- 4. Проверка на наличие задачи после типа коммита ----------
-    if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]\[${PREFIX_TASK_NAME}-[0-9]+\] ]]; then
-        echo "Ошибка: после типа коммита ожидается задача в формате [${PREFIX_TASK_NAME}-123]"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    #----------- 5. Проверка на наличие описания изменений ----------
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]*$ ]]; then
+    # ---------- 5. Проверка на наличие описания изменений после задачи ----------
+    if [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]*$ ]]; then
         echo "Ошибка: помимо типа коммита и задачи, в сообщении обязательно должно присутствовать описание изменений"
         echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
         exit 1
     fi
 
-    # ---------- 6. Проверка на наличие пробела и отсутствие лишних символов после задачи ----------
-    if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]] ]]; then
+    # ---------- 6. Проверка на наличие ровно одного пробела после задачи ----------
+    if ! [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]] ]]; then
         echo "Ошибка: после задачи должен находится один пробел и никаких лишних символов"
         echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
         exit 1
     fi
 
-    # ---------- 6.1 Проверка на наличие единственного пробела после задачи ----------
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]{2,} ]]; then
+    if [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]{2,} ]]; then
         echo "Ошибка: после задачи должен находится только один пробел"
         echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
         exit 1
     fi
 
-    DESCRIPTION_CHANGES=$(printf '%s\n' "${COMMIT_MESSAGE}" | sed -E "s/^(${ALLOWED_COMMIT_TYPES})[[:space:]]\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]//")
-
-elif [[ "${TASK_CHECK_MODE}" == "optional" ]]; then
-    # ---------- Режим optional: задача по желанию, но указанная — в правильном формате ----------
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]*$ ]]; then
-        echo "Ошибка: помимо типа коммита, в сообщении обязательно должно присутствовать описание изменений"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]] ]]; then
-        echo "Ошибка: после типа коммита должен находиться один пробел и никаких лишних символов"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]{2,} ]]; then
-        echo "Ошибка: после типа коммита должен находиться только один пробел"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    AFTER_TYPE=$(printf '%s\n' "${COMMIT_MESSAGE}" | sed -E "s/^(${ALLOWED_COMMIT_TYPES})[[:space:]]//")
-
-    if [[ "${AFTER_TYPE}" == \[* ]]; then
-        # После типа сразу идут скобки — это должна быть корректная задача нашего префикса
-        if ! [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\] ]]; then
-            echo "Ошибка: задача в скобках после типа коммита должна быть в формате [${PREFIX_TASK_NAME}-123]"
-            echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-            exit 1
-        fi
-
-        if [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]*$ ]]; then
-            echo "Ошибка: помимо типа коммита и задачи, в сообщении обязательно должно присутствовать описание изменений"
-            echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-            exit 1
-        fi
-
-        if ! [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]] ]]; then
-            echo "Ошибка: после задачи должен находится один пробел и никаких лишних символов"
-            echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-            exit 1
-        fi
-
-        if [[ "${AFTER_TYPE}" =~ ^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]{2,} ]]; then
-            echo "Ошибка: после задачи должен находится только один пробел"
-            echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-            exit 1
-        fi
-
-        DESCRIPTION_CHANGES=$(printf '%s\n' "${AFTER_TYPE}" | sed -E "s/^\[${PREFIX_TASK_NAME}-[0-9]+\][[:space:]]//")
-    else
-        DESCRIPTION_CHANGES="${AFTER_TYPE}"
-    fi
-
-else
-    # ---------- Режим disabled: задача не проверяется ----------
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]*$ ]]; then
-        echo "Ошибка: помимо типа коммита, в сообщении обязательно должно присутствовать описание изменений"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    if ! [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]] ]]; then
-        echo "Ошибка: после типа коммита должен находиться один пробел и никаких лишних символов"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    if [[ "${COMMIT_MESSAGE}" =~ ^(${ALLOWED_COMMIT_TYPES})[[:space:]]{2,} ]]; then
-        echo "Ошибка: после типа коммита должен находиться только один пробел"
-        echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
-        exit 1
-    fi
-
-    DESCRIPTION_CHANGES=$(printf '%s\n' "${COMMIT_MESSAGE}" | sed -E "s/^(${ALLOWED_COMMIT_TYPES})[[:space:]]//")
+elif [[ "${TASK_CHECK_MODE}" == "${MODE_REQUIRED}" ]]; then
+    # В режиме required задача обязательна — если после типа нет открывающей квадратной скобки, задача не указана
+    echo "Ошибка: после типа коммита ожидается задача в формате [${PREFIX_TASK_NAME}-123]"
+    echo "${EXAMPLE_GOOD_COMMIT_MESSAGE}"
+    exit 1
 fi
-
-# ---------- Получаем кол-во слов и символов в описании изменений ----------
-COUNT_WORDS_IN_DESCRIPTION_CHANGES=$(printf '%s\n' "${DESCRIPTION_CHANGES}" | wc -w)
-COUNT_CHARS_IN_DESCRIPTION_CHANGES=$(printf '%s' "${DESCRIPTION_CHANGES}" | wc -m)
 
 # ---------- 7. Проверка на минимальное количество слов в описании изменений ----------
 if (( COUNT_WORDS_IN_DESCRIPTION_CHANGES <= MIN_COUNT_WORDS_IN_DESCRIPTION_CHANGES )); then
@@ -305,7 +286,6 @@ if (( COUNT_CHARS_IN_DESCRIPTION_CHANGES <= MIN_COUNT_CHARS_IN_DESCRIPTION_CHANG
 fi
 
 # ---------- 9. Проверка на максимальное количество символов в сообщении коммита ----------
-LEN_COMMIT_MESSAGE=${#COMMIT_MESSAGE}
 if (( LEN_COMMIT_MESSAGE > MAX_LEN_COMMIT_MESSAGE )); then
     echo "Ошибка: текущая длина сообщения коммита: ${LEN_COMMIT_MESSAGE}. Это превышает лимит в ${MAX_LEN_COMMIT_MESSAGE} символов"
     echo "Пожалуйста, опиши свои изменения более компактно"
