@@ -844,13 +844,12 @@ EOF
   [[ "$output" == *"id = 'generic-credential-uri'"* ]]
 }
 
-@test "minVersion, файл VERSION и права +x на месте, маркеров версии в файлах нет" {
+@test "minVersion и права +x на месте, маркеров версии в файлах нет" {
   [ -x "$HOOK_SOURCE" ]
   ! grep -qF '# Managed by stingit' "$HOOK_SOURCE"
   ! grep -qF '# Stingit version:' "$HOOK_SOURCE"
   ! grep -qF '# Managed by stingit' "$CONFIG_SOURCE"
   ! grep -qF '# Stingit version:' "$CONFIG_SOURCE"
-  [ "$(cat "$BATS_TEST_DIRNAME/VERSION")" = "1.0.0" ]
   grep -qF 'minVersion = "2.0.3"' "$CONFIG_SOURCE"
   # В самом конфиге не должно лежать встроенных тестов правил — тесты живут в bats.
   ! grep -qF '[[rules.tests]]' "$CONFIG_SOURCE"
